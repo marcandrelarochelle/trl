@@ -950,6 +950,13 @@ class GRPOTrainer(_BaseTrainer):
             compute_loss_func="non-None value to disable scaling",
         )
 
+        self.use_dynamic_sampling = args.use_dynamic_sampling
+        self.use_multi_stage_loss = args.use_multi_stage_loss
+
+        if self.use_multi_stage_loss:
+            self.start_stage_marker = args.start_stage_marker
+            self.end_stage_marker = args.end_stage_marker
+
         # Reference model
         self.beta = args.beta
         if self.beta == 0.0:
@@ -1261,6 +1268,7 @@ class GRPOTrainer(_BaseTrainer):
         #                                          ...
         if dataset is None:
             dataset = self.train_dataset
+
         return RepeatSampler(
             data_source=dataset,
             mini_repeat_count=self.num_generations,
@@ -2702,6 +2710,17 @@ class GRPOTrainer(_BaseTrainer):
                     f"Invalid value for scale_rewards: {self.scale_rewards}. Must be one of 'batch', 'group', or 'none'."
                 )
 
+            if self.use_dynamic_sampling:
+                log_std_per_rewards = torch.log(std_per_reward_funcs)
+                masked_inf_tensor = torch.masked.masked_tensor(log_std_per_rewards, ~torch.isinf(log_std_per_rewards))
+
+                mininimum_std_per_rewards = masked_inf_tensor.amin(dim=0).to_tensor(torch.nan).expand_as(rewards)
+                maximum_std_per_rewards = masked_inf_tensor.amax(dim=0).to_tensor(torch.nan).expand_as(rewards)
+
+                normalization = ((log_std_per_rewards - mininimum_std_per_rewards) / (maximum_std_per_rewards - mininimum_std_per_rewards)) * (1 - 0.2) + 0.2
+
+                rewards *= torch.nan_to_num(normalization, 1)
+
             advantages = rewards - mean_grouped_rewards
             if self.scale_rewards != "none":
                 advantages = advantages / (std_rewards + 1e-4)
@@ -2711,14 +2730,30 @@ class GRPOTrainer(_BaseTrainer):
             grouped = rewards_per_func.view(-1, num_generations, len(self.reward_funcs))
             mean_k = torch.nanmean(grouped, dim=1, keepdim=True)
             std_k = nanstd(grouped, dim=1, keepdim=True) if num_generations > 1 else torch.zeros_like(mean_k)
+
             reward_k = (grouped - mean_k) / (std_k + 1e-4)
             reward_k = reward_k.view(-1, len(self.reward_funcs))
-            rewards = (reward_k * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
+            rewards = (reward_k * self.reward_weights.to(device).unsqueeze(0))
             rewards[unscorable_mask] = torch.nan
+
+            if self.use_dynamic_sampling:
+                std_per_reward_funcs = std_k.view(-1, len(self.reward_funcs)).repeat_interleave(num_generations, dim=0)
+
+                log_std_per_rewards = torch.log(std_per_reward_funcs)
+                masked_inf_tensor = torch.masked.masked_tensor(log_std_per_rewards, ~torch.isinf(log_std_per_rewards))
+                
+                mininimum_std_per_rewards = masked_inf_tensor.amin(dim=0).to_tensor(torch.nan).expand_as(rewards)
+                maximum_std_per_rewards = masked_inf_tensor.amax(dim=0).to_tensor(torch.nan).expand_as(rewards)
+                
+                normalization = ((log_std_per_rewards - mininimum_std_per_rewards) / (maximum_std_per_rewards - mininimum_std_per_rewards)) * (1 - 0.2) + 0.2
+                
+                rewards = rewards * torch.nan_to_num(normalization, 1)
+
+            rewards = rewards.nansum(dim=1)
+
             std_rewards = nanstd(rewards).expand_as(rewards) if rewards.numel() > 1 else torch.zeros_like(rewards)
             advantages = (rewards - torch.nanmean(rewards)) / (std_rewards + 1e-4)
             is_std_zero = torch.isclose(std_rewards, torch.zeros_like(std_rewards))  # for logging
-
         else:
             raise ValueError(
                 f"Invalid multi_objective_aggregation: {self.multi_objective_aggregation}. Must be "
@@ -2988,6 +3023,47 @@ class GRPOTrainer(_BaseTrainer):
 
         return phi_seq  # (B, 1)
 
+    @staticmethod
+    def create_mask_between_markers(completion_ids, start_id, end_id):
+        """
+        completion_ids: [B, T] tensor of ids
+        Returns:
+            mask: [B, T] bool tensor, True between start_id and end_id inclusive
+        """
+        if completion_ids.dim() != 2:
+            raise ValueError(f"Expected completion_ids with shape [B, T], got {tuple(completion_ids.shape)}")
+    
+        B, T = completion_ids.shape
+        device = completion_ids.device
+        positions = torch.arange(T, device=device).unsqueeze(0).expand(B, T)
+    
+        start_match = completion_ids.eq(start_id)
+        end_match = completion_ids.eq(end_id)
+    
+        has_start = start_match.any(dim=1)
+        has_end = end_match.any(dim=1)
+    
+        start_pos = torch.where(
+            has_start,
+            start_match.float().argmax(dim=1),
+            torch.full((B,), T, device=device, dtype=torch.long),
+        )
+        end_pos = torch.where(
+            has_end,
+            end_match.float().argmax(dim=1),
+            torch.full((B,), -1, device=device, dtype=torch.long),
+        )
+    
+        valid = has_start & has_end & (start_pos <= end_pos)
+    
+        mask = (
+            (positions >= start_pos.unsqueeze(1)) &
+            (positions <= end_pos.unsqueeze(1)) &
+            valid.unsqueeze(1)
+        )
+    
+        return mask
+
     def _compute_loss(self, model, inputs):
         # Compute the per-token log probabilities for the model
         prompt_ids, prompt_mask = inputs["prompt_ids"], inputs["prompt_mask"]
@@ -3121,36 +3197,51 @@ class GRPOTrainer(_BaseTrainer):
             per_token_loss = per_token_loss + self.beta * per_token_kl
 
         mode = "train" if self.model.training else "eval"
-        if self.loss_type in ["grpo", "sapo"]:
-            loss = ((per_token_loss * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)).mean()
-            normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0  # no accum in eval
-            policy_loss = loss.detach()
-            loss = loss / normalizer
-        elif self.loss_type == "bnpo":
-            loss = (per_token_loss * mask).sum() / mask.sum().clamp(min=1.0)
-            normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0  # no accum in eval
-            policy_loss = loss.detach()
-            loss = loss / normalizer
-        elif self.loss_type == "dr_grpo":
-            loss = (per_token_loss * mask).sum() / (per_token_loss.size(0) * self.max_completion_length)
-            normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0  # no accum in eval
-            policy_loss = loss.detach()
-            loss = loss / normalizer
-        elif self.loss_type in ["cispo", "dapo", "vespo"]:
-            # `num_items_in_batch` spans the generation batch, so rescale it to one accumulation window
-            normalizer = inputs["num_items_in_batch"].clamp(min=1.0) / self.accelerator.num_processes
-            if mode == "train":  # in eval, the batch is neither split across steps nor accumulated
-                normalizer = normalizer * self.current_gradient_accumulation_steps / self.args.steps_per_generation
-            loss = (per_token_loss * mask).sum() / normalizer
-            policy_loss = loss.detach()
-        elif self.loss_type == "luspo":
-            # Unless importance_sampling_level="token" (not recommended here), per_token_loss is expected to be (B, 1)
-            loss = (per_token_loss * mask.sum(1, keepdim=True)).mean()
-            normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0
-            policy_loss = loss.detach()
-            loss = loss / normalizer
+        loss = torch.tensor(0, dtype=per_token_loss.dtype, device=per_token_loss.device)
+        policy_loss = torch.tensor(0, dtype=per_token_loss.dtype, device=per_token_loss.device)
+
+        if self.use_multi_stage_loss:
+            stage_mask = self._create_mask_between_markers(completion_ids)
+            multi_stage_mask = [stage_mask, ~stage_mask]
         else:
-            raise ValueError(f"Unknown loss type: {self.loss_type}")
+            multi_stage_mask = [torch.tensor(1, dtype=per_token_loss.dtype, device=per_token_loss.device)]
+
+        for stage_mask in multi_stage_mask:
+            per_token_stage_loss = per_token_loss * stage_mask
+            
+            if self.loss_type in ["grpo", "sapo"]:
+                intermediate_loss = ((per_token_stage_loss * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)).mean()
+                normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0  # no accum in eval
+                policy_loss += intermediate_loss.detach()
+                intermediate_loss = intermediate_loss / normalizer
+            elif self.loss_type == "bnpo":
+                intermediate_loss = (per_token_stage_loss * mask).sum() / mask.sum().clamp(min=1.0)
+                normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0  # no accum in eval
+                policy_loss += intermediate_loss.detach()
+                intermediate_loss = intermediate_loss / normalizer
+            elif self.loss_type == "dr_grpo":
+                intermediate_loss = (per_token_stage_loss * mask).sum() / (per_token_stage_loss.size(0) * self.max_completion_length)
+                normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0  # no accum in eval
+                policy_loss += intermediate_loss.detach()
+                intermediate_loss = intermediate_loss / normalizer
+            elif self.loss_type in ["cispo", "dapo", "vespo"]:
+                # `num_items_in_batch` spans the generation batch, so rescale it to one accumulation window
+                normalizer = inputs["num_items_in_batch"].clamp(min=1.0) / self.accelerator.num_processes
+                if mode == "train":  # in eval, the batch is neither split across steps nor accumulated
+                    normalizer = normalizer * self.current_gradient_accumulation_steps / self.args.steps_per_generation
+                intermediate_loss = (per_token_stage_loss * mask).sum() / normalizer
+                policy_loss += intermediate_loss.detach()
+            elif self.loss_type == "luspo":
+                # Unless importance_sampling_level="token" (not recommended here), per_token_stage_loss is expected to be (B, 1)
+                intermediate_loss = (per_token_stage_loss * mask.sum(1, keepdim=True)).mean()
+                normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0
+                policy_loss += intermediate_loss.detach()
+                intermediate_loss = intermediate_loss / normalizer
+            else:
+                raise ValueError(f"Unknown loss type: {self.loss_type}")
+            
+            
+            loss += intermediate_loss
 
         # Entropy bonus: add entropy regularization to encourage exploration. _entropy_bonus_enabled is set
         # whenever a non-zero static coef is set OR adaptive mode is enabled (adaptive stays enabled even when

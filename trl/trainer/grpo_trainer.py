@@ -2265,6 +2265,34 @@ class GRPOTrainer(_BaseTrainer):
 
         return prompt_ids, completion_ids, tool_mask, completions, logprobs, extra_fields, images, tool_images
 
+    def compute_reasoning_score_between_layers(self, first_layer, second_layer):
+        m = 0.5 * (first_layer + second_layer)
+        return 0.5 * ((torch.nn.functional.kl_div(m, first_layer, reduction='none', log_target=True).sum(-1) / first_layer.size(-1)) + (torch.nn.functional.kl_div(second_layer, m, reduction='none', log_target=True).sum(-1) / first_layer.size(-1)))
+
+    def compute_reasoning_score(self, hidden_states_logit):
+        reasoning_score = None
+        reasoning_scores = []
+        
+        for j in range(0, hidden_states_logit.shape[1]):
+            last_layer = hidden_states_logit[:,j:,-1]
+
+            reasoning_score_per_layer = []
+            
+            for i in range(0, hidden_states_logit.shape[2] - 1):
+                score = self.compute_reasoning_score_between_layers(hidden_states_logit[:,j:,i], last_layer)
+                reasoning_score_per_layer.append(score)
+
+            reasoning_scores.append(torch.clamp(torch.stack(reasoning_score_per_layer, dim=1).mean(-1) * 1e3, min=-4) / 2)
+        
+        #Step algo
+        for i in range(0, len(reasoning_scores)-1):
+            if reasoning_score is not None:
+                reasoning_score += -reasoning_scores[i+1] + reasoning_scores[i]
+            else:
+                reasoning_score = -reasoning_scores[i+1] + reasoning_scores[i]
+
+        return reasoning_score
+
     def _generate_and_score_completions(
         self, inputs: list[dict[str, torch.Tensor | Any]]
     ) -> dict[str, torch.Tensor | Any]:
@@ -2570,7 +2598,7 @@ class GRPOTrainer(_BaseTrainer):
             if self.args.gradient_accumulation_steps % generate_every != 0 or (
                 self.use_vllm and self.vllm_importance_sampling_correction
             ):
-                old_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
+                old_per_token_logps, _, _, old_hidden_states_logps = self._get_per_token_logps_and_entropies(
                     self.model,
                     prompt_completion_ids,
                     attention_mask,
@@ -2582,6 +2610,7 @@ class GRPOTrainer(_BaseTrainer):
                 )
             else:
                 old_per_token_logps = None
+                old_hidden_states_logps = None
 
             # Compute the importance sampling ratio when using vLLM, to correct for potential distribution mismatch
             if self.use_vllm and self.vllm_importance_sampling_correction:
@@ -2633,7 +2662,7 @@ class GRPOTrainer(_BaseTrainer):
             # Compute the per-token log probabilities for the reference model
             if self.beta != 0.0:
                 if self.ref_model is not None:
-                    ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
+                    ref_per_token_logps, _, _, ref_hidden_states_logps = self._get_per_token_logps_and_entropies(
                         self.ref_model,
                         prompt_completion_ids,
                         attention_mask,
@@ -2649,7 +2678,7 @@ class GRPOTrainer(_BaseTrainer):
                     # - Re-training an existing adapter: an initial copy is loaded under the name "ref".
                     model = self.accelerator.unwrap_model(self.model)
                     with use_adapter(model, adapter_name="ref" if "ref" in model.peft_config else None):
-                        ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
+                        ref_per_token_logps, _, _, ref_hidden_states_logps = self._get_per_token_logps_and_entropies(
                             self.model,
                             prompt_completion_ids,
                             attention_mask,
@@ -2661,6 +2690,7 @@ class GRPOTrainer(_BaseTrainer):
                         )
             else:
                 ref_per_token_logps = None
+                ref_hidden_states_logps = None
 
         # Decode
         prompts_text = self.processing_class.batch_decode(prompt_ids, skip_special_tokens=True)
@@ -2680,6 +2710,20 @@ class GRPOTrainer(_BaseTrainer):
         # rewards_per_func to extract each process's subset.
         rewards_per_func = self._calculate_rewards(inputs, prompts, completions, completion_ids_list)
         num_generations = self.num_generations if mode == "train" else self.num_generations_eval
+
+        reasoning_score = None
+        
+        if old_hidden_states_logps is not None:
+            old_reasoning_score = self.compute_reasoning_score(old_hidden_states_logps)
+
+        if ref_hidden_states_logps is not None:
+            ref_reasoning_score = self.compute_reasoning_score(ref_hidden_states_logps)
+        else:
+            ref_reasoning_score = old_reasoning_score
+
+        print(ref_reasoning_score)
+
+        rewards_per_func = torch.cat((rewards_per_func, ref_reasoning_score.unsqueeze(-1)), dim=-1) 
 
         # A completion for which every reward function returned None is unscorable. nansum would collapse it to 0,
         # which both biases the per-group baseline and hands the completion a spurious advantage. Mark these rows NaN
@@ -2783,6 +2827,9 @@ class GRPOTrainer(_BaseTrainer):
         self._metrics[mode]["reward"].append(torch.nanmean(rewards).item())
         self._metrics[mode]["reward_std"].append(nanstd(rewards).item())
         self._metrics[mode]["frac_reward_zero_std"].append(is_std_zero.float().mean().item())
+
+        self._metrics[mode][f"rewards/reasoning_score/mean"].append(torch.nanmean(ref_reasoning_score).item())
+        self._metrics[mode][f"rewards/reasoning_score/std"].append(nanstd(ref_reasoning_score).item())
 
         # Log prompt and completion texts
         self._logs["prompt"].extend(gather_object(prompts_text))
